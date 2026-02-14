@@ -4,6 +4,28 @@ import { ChatMessage, FigureSuggestion, AIDetectionResult, AnalysisSection, Chan
 
 export type AnalysisMode = 'manuscript' | 'conceptual';
 
+// --- API Key Management (Fix #2/#4: runtime key support) ---
+let _apiKey: string | null = null;
+
+export function setApiKey(key: string) {
+    _apiKey = key;
+}
+
+export function getApiKey(): string | null {
+    return _apiKey || (typeof process !== 'undefined' && process.env ? process.env.API_KEY : null) || null;
+}
+
+function requireClient(): GoogleGenAI {
+    const key = getApiKey();
+    if (!key) throw new Error("API Key is missing");
+    return new GoogleGenAI({ apiKey: key });
+}
+
+// --- Gemini Model Names ---
+const GEMINI_PRO = "gemini-3-pro-preview";
+const GEMINI_FLASH = "gemini-3-pro-preview";
+const GEMINI_IMAGE = "gemini-3-pro-image-preview";
+
 // Increased chunk size to cover approx "3 chapters"
 const CHUNK_SIZE = 25000;
 const CONCURRENCY_LIMIT = 6;
@@ -452,15 +474,14 @@ async function processInBatches<T, R>(items: T[], batchSize: number, iterator: (
 // 1. ANALYSIS & AUDIT (Legacy but preserved)
 // ------------------------------------------------------------------
 export async function analyzeMarkdown(content: string, instruction?: string, mode: AnalysisMode = 'manuscript', onProgress?: (status: string) => void): Promise<AnalysisSection[]> {
-  if (!process.env.API_KEY) throw new Error("API Key is missing");
-  const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+  const ai = requireClient();
   const chunks = chunkText(content, CHUNK_SIZE);
   
   const processChunk = async (chunk: string, index: number): Promise<AnalysisSection> => {
       if (onProgress) onProgress(`Processing Segment ${index + 1}/${chunks.length}...`);
       try {
         const response = await ai.models.generateContent({
-            model: "gemini-3-pro-preview",
+            model: GEMINI_PRO,
             contents: `Segment ${index+1}/${chunks.length}. Audit this section. ${instruction || ''}\nContent:\n${chunk}`, 
             config: {
                 systemInstruction: `${PRIME_DIRECTIVE} ROLE: SENIOR TECHNICAL EDITOR.`,
@@ -497,8 +518,7 @@ export async function analyzeMarkdown(content: string, instruction?: string, mod
 // 2. PARALLEL DETECTOR (New Implementation)
 // ------------------------------------------------------------------
 export async function detectAI(content: string, settings?: DetectionSettings, onProgress?: (status: string) => void): Promise<AIDetectionResult> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
     
     // Chunking to support massive manuscripts
     const chunks = chunkText(content, CHUNK_SIZE);
@@ -528,7 +548,7 @@ export async function detectAI(content: string, settings?: DetectionSettings, on
     const processChunk = async (chunk: string, index: number): Promise<AIDetectionResult> => {
         if (onProgress) onProgress(`Scanning Segment ${index + 1}/${chunks.length}...`);
         const response = await ai.models.generateContent({
-            model: "gemini-3-pro-preview",
+            model: GEMINI_PRO,
             contents: `Analyze Segment ${index+1}/${chunks.length}.\n\nTEXT:\n${chunk}`,
             config: {
                 systemInstruction: systemPrompt,
@@ -622,8 +642,7 @@ export async function detectAI(content: string, settings?: DetectionSettings, on
 // 3. HUMANIZER (GhostWriter)
 // ------------------------------------------------------------------
 export async function humanizeMarkdown(content: string, targetSelection?: string, onProgress?: (status: string) => void, instruction?: string): Promise<AnalysisSection[]> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
     const textToProcess = targetSelection || content;
     const chunks = chunkText(textToProcess, CHUNK_SIZE);
 
@@ -631,7 +650,7 @@ export async function humanizeMarkdown(content: string, targetSelection?: string
         if (onProgress) onProgress(`Injecting Entropy Segment ${index + 1}/${chunks.length}...`);
         try {
             const response = await ai.models.generateContent({
-                model: "gemini-3-pro-preview",
+                model: GEMINI_PRO,
                 contents: `Segment ${index+1}/${chunks.length}. Humanize this.\nText:\n${chunk}`,
                 config: {
                     systemInstruction: PRIME_DIRECTIVE + "\n" + GHOSTWRITER_PROMPT + (instruction ? `\nUSER INSTRUCTION: ${instruction}` : ""),
@@ -673,8 +692,7 @@ export async function activeResearchChat(
     newMessage: string, 
     documentContext: string
 ): Promise<{ text: string, toolCalls?: any[] }> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
 
     // Strict tools per user request
     const tools = [
@@ -685,7 +703,7 @@ export async function activeResearchChat(
 
     try {
         const chat = ai.chats.create({
-            model: 'gemini-3-pro-preview', 
+            model: GEMINI_PRO,
             config: {
                 // Strict user provided system instruction for Professor Persona
                 systemInstruction: PROFESSOR_PRIME_DIRECTIVE + `\n\nCONTEXT:\n${documentContext.substring(0, 100000)}`,
@@ -739,8 +757,7 @@ export async function activeResearchChat(
 // ------------------------------------------------------------------
 
 export async function identifyReviewers(content: string): Promise<ReviewerPersona[]> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
     
     // Analyze abstract/intro to determine domain
     const context = content.substring(0, 50000); 
@@ -774,8 +791,7 @@ export async function identifyReviewers(content: string): Promise<ReviewerPerson
 }
 
 export async function simulatePeerReview(content: string, persona: ReviewerPersona, onProgress?: (status: string) => void): Promise<PeerReview> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
 
     // Use chunking to ensure the reviewer "reads" the whole thing
     const chunks = chunkText(content, CHUNK_SIZE);
@@ -789,7 +805,7 @@ export async function simulatePeerReview(content: string, persona: ReviewerPerso
     
     const notes = await processInBatches(chunks, CONCURRENCY_LIMIT, async (chunk, idx) => {
         const res = await ai.models.generateContent({
-            model: "gemini-3-pro-preview",
+            model: GEMINI_PRO,
             contents: `${notesPrompt}\n\nSECTION ${idx+1}:\n${chunk}`
         });
         return `Notes on Section ${idx+1}: ${res.text}`;
@@ -846,8 +862,7 @@ export async function simulatePeerReview(content: string, persona: ReviewerPerso
 // 6. DEVIL'S ADVOCATE CRITIC
 // ------------------------------------------------------------------
 export async function critiqueReviewPrompt(originalContent: string, reviewText: string, constraints: any): Promise<{ severity: 'minor' | 'major' | 'critical', revisedPrompt: string, rationale: string }> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
 
     // Use a smaller context window for efficiency, just abstract or relevant sections if possible, 
     // but the prompt implies it reads the whole paper. We'll use a summary strategy for the critic context if it's too large.
@@ -900,8 +915,7 @@ export async function critiqueReviewPrompt(originalContent: string, reviewText: 
 }
 
 export async function generateResearchEdits(researchLog: string, originalContent: string): Promise<AnalysisSection> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
 
     const response = await ai.models.generateContent({
         model: "gemini-3-pro-preview",
@@ -954,11 +968,10 @@ export async function generateResearchEdits(researchLog: string, originalContent
 // UTILS (Legacy Chat Wrappers)
 // ------------------------------------------------------------------
 export async function chatAboutDetection(history: ChatMessage[], question: string, originalText: string, analysisResult: AIDetectionResult): Promise<{ text: string }> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
     try {
         const chat = ai.chats.create({
-            model: 'gemini-3-pro-preview',
+            model: GEMINI_PRO,
             history: [
                 { role: 'user', parts: [{ text: `Context: Verdict ${analysisResult.verdict}` }] },
                 ...history.map(msg => ({ role: msg.role, parts: [{ text: msg.text }] }))
@@ -970,14 +983,13 @@ export async function chatAboutDetection(history: ChatMessage[], question: strin
 }
 
 export async function generateRefinementPrompt(detectionResult: AIDetectionResult): Promise<string> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
     
     const suggestions = detectionResult.segments.filter(s => s.suggestion).map(s => `Issue: ${s.explanation}\nFix: ${s.suggestion}`).join('\n\n');
     const promptContent = `The following are issues identified by an AI detector/Accuracy scan in a manuscript:\n\n${suggestions}\n\nCreate a single, comprehensive "Meta Synthesis Prompt" that I can give to a writer (or an AI agent) to rewrite the manuscript and address all these issues simultaneously. The prompt should be directive and specific.`;
 
     const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
+        model: GEMINI_FLASH,
         contents: promptContent,
     });
     return response.text || "";
@@ -989,11 +1001,11 @@ export async function chatWithAI(history: ChatMessage[], newMessage: string, doc
 }
 
 export async function scanForFigures(content: string): Promise<FigureSuggestion[]> {
-    if (!process.env.API_KEY) return [];
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    if (!getApiKey()) return [];
+    const ai = requireClient();
     try {
         const response = await ai.models.generateContent({
-            model: "gemini-3-pro-preview",
+            model: GEMINI_PRO,
             contents: `Scan for figures: ${content.substring(0, 30000)}`,
             config: { responseMimeType: "application/json", responseSchema: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { context: {type:Type.STRING}, title:{type:Type.STRING}, description:{type:Type.STRING}, caption:{type:Type.STRING} }, required:["context","title","description","caption"] } } }
         });
@@ -1002,10 +1014,9 @@ export async function scanForFigures(content: string): Promise<FigureSuggestion[
 }
 
 export async function generateFigure(context: string, size: '1K' | '2K' | '4K'): Promise<string> {
-    if (!process.env.API_KEY) throw new Error("API Key is missing");
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+    const ai = requireClient();
     const response = await ai.models.generateContent({
-        model: 'gemini-3-pro-image-preview',
+        model: GEMINI_IMAGE,
         contents: { parts: [{ text: `Scientific viz: ${context}` }] },
         config: { imageConfig: { imageSize: size, aspectRatio: "16:9" } }
     });

@@ -287,10 +287,10 @@ const AISidebar: React.FC<AISidebarProps> = ({ isOpen, onClose, markdown, onAppl
       const savedAnalysis = localStorage.getItem('md2pdf_analysis_sections');
       const savedHumanize = localStorage.getItem('md2pdf_humanize_sections');
       if (savedAnalysis) {
-          try { setAnalysisSections(JSON.parse(savedAnalysis)); } catch(e) {}
+          try { setAnalysisSections(JSON.parse(savedAnalysis)); } catch(e) { console.warn("Failed to parse saved analysis sections:", e); }
       }
       if (savedHumanize) {
-          try { setHumanizeSections(JSON.parse(savedHumanize)); } catch(e) {}
+          try { setHumanizeSections(JSON.parse(savedHumanize)); } catch(e) { console.warn("Failed to parse saved humanize sections:", e); }
       }
   }, []);
 
@@ -435,7 +435,8 @@ const AISidebar: React.FC<AISidebarProps> = ({ isOpen, onClose, markdown, onAppl
 
       for (const change of sortedChanges) {
           if (newMarkdown.includes(change.originalText)) {
-              newMarkdown = newMarkdown.replace(change.originalText, change.replacementText);
+              // Fix #11: replaceAll to handle duplicate text occurrences
+              newMarkdown = newMarkdown.replaceAll(change.originalText, change.replacementText);
               appliedCount++;
           }
       }
@@ -465,7 +466,7 @@ const AISidebar: React.FC<AISidebarProps> = ({ isOpen, onClose, markdown, onAppl
       let appliedCount = 0;
       for (const change of allChanges) {
           if (newMarkdown.includes(change.originalText)) {
-              newMarkdown = newMarkdown.replace(change.originalText, change.replacementText);
+              newMarkdown = newMarkdown.replaceAll(change.originalText, change.replacementText);
               appliedCount++;
           }
       }
@@ -493,7 +494,7 @@ const AISidebar: React.FC<AISidebarProps> = ({ isOpen, onClose, markdown, onAppl
       allChanges.sort((a, b) => b.originalText.length - a.originalText.length);
       for (const change of allChanges) {
           if (patchedMarkdown.includes(change.originalText)) {
-              patchedMarkdown = patchedMarkdown.replace(change.originalText, change.replacementText);
+              patchedMarkdown = patchedMarkdown.replaceAll(change.originalText, change.replacementText);
           }
       }
       
