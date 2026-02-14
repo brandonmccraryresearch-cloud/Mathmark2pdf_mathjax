@@ -1,5 +1,5 @@
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -10,11 +10,12 @@ import AISidebar from './components/AISidebar';
 import { ViewMode, DocumentState, InsertType, Preset, PageSize, Template, FontSize, PDFSettings, PreviewLayout, EditorMode } from './types';
 import { insertMarkdown, defaultMarkdown } from './lib/markdown-utils';
 import { insertLatex, latexToHtml, defaultLatex } from './lib/latex-utils';
-import { ArrowLeftRight, MousePointerClick, Key } from 'lucide-react';
+import { ArrowLeftRight, MousePointerClick, Key, Unlink, Link as LinkIcon } from 'lucide-react';
 import { Preferences } from '@capacitor/preferences';
 import { Capacitor } from '@capacitor/core';
 import { Keyboard } from '@capacitor/keyboard';
 import { saveFile } from './lib/filesystem-adapter';
+import { setApiKey, getApiKey } from './lib/gemini';
 
 declare const html2pdf: any;
 declare global {
@@ -27,6 +28,56 @@ declare global {
   }
 }
 const getHtmlDocx = () => (window as any).htmlDocx;
+
+// Fix #5: IndexedDB persistence for large documents (localStorage has ~5MB limit)
+const IDB_NAME = 'md2pdf_store';
+const IDB_STORE = 'documents';
+const IDB_KEY = 'autosave';
+
+function openIDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSave(data: any): Promise<void> {
+  try {
+    const db = await openIDB();
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(data, IDB_KEY);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Fallback to localStorage if IndexedDB fails
+    try { localStorage.setItem('md2pdf_autosave', JSON.stringify(data)); } catch { /* quota exceeded, silently fail */ }
+  }
+}
+
+async function idbLoad(): Promise<any | null> {
+  try {
+    const db = await openIDB();
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+    const result = await new Promise<any>((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    if (result) return result;
+  } catch { /* fall through */ }
+  // Fallback: try localStorage (migration from old storage)
+  const saved = localStorage.getItem('md2pdf_autosave');
+  if (saved) {
+    try { return JSON.parse(saved); } catch { /* corrupt data */ }
+  }
+  return null;
+}
 
 const fontSizeMap: Record<FontSize, string> = {
   'Small': 'text-xs', 'Medium': 'text-sm', 'Large': 'text-base', 'Extra Large': 'text-lg'
@@ -81,7 +132,7 @@ function App() {
   });
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [previewLayout, setPreviewLayout] = useState<PreviewLayout>('continuous');
-  const [isSyncActive, setIsSyncActive] = useState(false);
+  const [isSyncActive, setIsSyncActive] = useState(true);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [spellCheck, setSpellCheck] = useState(false);
@@ -101,8 +152,9 @@ function App() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const editorContainerRef = useRef<HTMLDivElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
+  const isScrollingRef = useRef<'editor' | 'preview' | null>(null);
 
-  const markdownComponents: any = {
+  const markdownComponents: Record<string, React.ComponentType<any>> = {
     a: ({node, ...props}: any) => <a {...props} className="text-brand-red hover:underline decoration-brand-gold/50 dark:text-red-400" target="_blank" rel="noopener noreferrer" />,
     img: ({node, ...props}: any) => <img {...props} className="rounded-lg shadow-md max-w-full inline-block" loading="lazy" />,
     table: ({node, ...props}: any) => <div className="overflow-x-auto my-4"><table {...props} className="min-w-full divide-y divide-gray-200 dark:divide-gray-700 border dark:border-gray-700" /></div>,
@@ -167,7 +219,7 @@ function App() {
       try {
         const { value } = await Preferences.get({ key: 'GEMINI_API_KEY' });
         if (value) {
-            process.env.API_KEY = value;
+            setApiKey(value);
             setHasApiKey(true);
             return;
         }
@@ -176,7 +228,7 @@ function App() {
             const hasKey = await aistudio.hasSelectedApiKey();
             setHasApiKey(hasKey);
         } else {
-            if (process.env.API_KEY) {
+            if (getApiKey()) {
                 setHasApiKey(true);
             }
         }
@@ -189,10 +241,10 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const savedDoc = localStorage.getItem('md2pdf_autosave');
-    if (savedDoc) {
+    // Fix #5: Load from IndexedDB (with localStorage fallback/migration)
+    idbLoad().then(parsed => {
+      if (parsed) {
         try {
-            const parsed = JSON.parse(savedDoc);
             const mergedSettings = {
                 orientation: 'portrait',
                 margins: 15,
@@ -206,21 +258,22 @@ function App() {
                 isFontOverridden: false,
                 ...parsed.pdfSettings
             };
-            
+
             // Migration for old saves that didn't have separate content buffers
             if (!parsed.markdownContent) parsed.markdownContent = parsed.content;
             if (!parsed.latexContent) parsed.latexContent = defaultLatex;
             if (!parsed.mode) parsed.mode = 'markdown';
-            
-            setDoc(prev => ({ 
-              ...prev, 
-              ...parsed, 
+
+            setDoc(prev => ({
+              ...prev,
+              ...parsed,
               pdfSettings: mergedSettings
             }));
             setHistory([parsed.content]);
             setHistoryIndex(0);
         } catch (e) { console.error("Autosave load failed", e); }
-    }
+      }
+    });
     const savedPresets = localStorage.getItem('md2pdf_presets');
     if (savedPresets) {
         try {
@@ -234,8 +287,8 @@ function App() {
     setSaveStatus('saving');
     if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     saveTimeoutRef.current = setTimeout(() => {
-        localStorage.setItem('md2pdf_autosave', JSON.stringify(doc));
-        setSaveStatus('saved');
+        // Fix #5: Save to IndexedDB (handles large docs with base64 images)
+        idbSave(doc).then(() => setSaveStatus('saved'));
     }, 1000);
     return () => { if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current); };
   }, [doc]);
@@ -264,17 +317,29 @@ function App() {
     }
   }, [doc.content, doc.mode]);
 
-  const handleScroll = (source: 'editor' | 'preview') => {
+  const handleScroll = useCallback((source: 'editor' | 'preview') => {
+    if (!isSyncActive) return;
+    if (isScrollingRef.current && isScrollingRef.current !== source) return;
+
+    isScrollingRef.current = source;
     const editor = editorContainerRef.current;
     const preview = previewContainerRef.current;
-    if (!editor || !preview) return;
-    if (source === 'editor') {
-      const percentage = editor.scrollTop / (editor.scrollHeight - editor.clientHeight);
-      preview.scrollTop = percentage * (preview.scrollHeight - preview.clientHeight);
-    } else {
-      const percentage = preview.scrollTop / (preview.scrollHeight - preview.clientHeight);
-      editor.scrollTop = percentage * (editor.scrollHeight - editor.clientHeight);
+    if (editor && preview) {
+      if (source === 'editor') {
+        const percentage = editor.scrollTop / (editor.scrollHeight - editor.clientHeight);
+        preview.scrollTop = percentage * (preview.scrollHeight - preview.clientHeight);
+      } else {
+        const percentage = preview.scrollTop / (preview.scrollHeight - preview.clientHeight);
+        editor.scrollTop = percentage * (editor.scrollHeight - editor.clientHeight);
+      }
     }
+    setTimeout(() => { isScrollingRef.current = null; }, 50);
+  }, [isSyncActive]);
+
+  const toggleSync = () => {
+    const nextState = !isSyncActive;
+    setIsSyncActive(nextState);
+    if (nextState) handleScroll('editor');
   };
 
   const handleTemplateChange = (newTemplate: Template) => {
@@ -480,8 +545,24 @@ function App() {
     await saveFile(`${doc.title || 'untitled'}.html`, blob, 'text/html');
   };
 
-  // Simplified Exports for brevity - assume existing logic calls saveFile
-  const handleExportDOCX = async () => { /* ... existing DOCX logic ... */ };
+  // Fix #8: Implement DOCX export (was an empty stub)
+  const handleExportDOCX = async () => {
+    const element = document.getElementById('markdown-preview');
+    if (!element) return;
+    const htmlDocx = getHtmlDocx();
+    if (!htmlDocx) {
+      alert("DOCX library (html-docx-js) not loaded.");
+      return;
+    }
+    const fontLink = document.querySelector("link[href*='fonts.googleapis.com']")?.outerHTML || '';
+    const wrappedHtml = `<!DOCTYPE html><html><head><meta charset="UTF-8">${fontLink}
+      <style>body { font-family: '${doc.pdfSettings.textFont}', sans-serif; line-height: ${doc.pdfSettings.lineHeight}; }
+      p { margin-bottom: 1em; } table { border-collapse: collapse; width: 100%; }
+      th, td { border: 1px solid #ccc; padding: 8px; }</style>
+      </head><body>${element.innerHTML}</body></html>`;
+    const blob = htmlDocx.asBlob(wrappedHtml, { orientation: doc.pdfSettings.orientation });
+    await saveFile(`${doc.title || 'document'}.docx`, blob, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+  };
   
   const handleExportPDF = async () => {
     const element = document.getElementById('markdown-preview');
@@ -541,7 +622,7 @@ function App() {
         if (Capacitor.isNativePlatform()) {
              await Preferences.set({ key: 'GEMINI_API_KEY', value: manualApiKey });
         }
-        process.env.API_KEY = manualApiKey;
+        setApiKey(manualApiKey);
         setHasApiKey(true);
     } else {
         alert('Invalid API Key format. Must start with "AIza".');
@@ -643,7 +724,7 @@ function App() {
                     className={`flex flex-col h-full overflow-y-auto border-r border-gray-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 transition-all duration-300 ${
                         viewMode === 'editor' ? 'w-full' : viewMode === 'split' ? 'w-1/2' : 'w-0 hidden'
                     }`}
-                    onScroll={() => viewMode === 'split' && !isSyncActive && handleScroll('editor')}
+                    onScroll={() => handleScroll('editor')}
                 >
                     <textarea
                         ref={textareaRef}
@@ -658,12 +739,13 @@ function App() {
                 {viewMode === 'split' && (
                     <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 pointer-events-none">
                         <button
-                            onClick={() => setIsSyncActive(!isSyncActive)}
+                            onClick={toggleSync}
                             className={`pointer-events-auto p-2 rounded-full shadow-lg border transition-all duration-200 ${
                                 isSyncActive ? 'bg-brand-red text-white border-brand-red scale-110' : 'bg-white dark:bg-zinc-800 text-gray-400 dark:text-gray-500 hover:text-brand-red'
                             }`}
+                            title={isSyncActive ? "Syncing (Click to Unlink)" : "Unlinked (Click to Snap)"}
                         >
-                            {isSyncActive ? <MousePointerClick size={20} className="animate-pulse" /> : <ArrowLeftRight size={20} />}
+                            {isSyncActive ? <LinkIcon size={20} /> : <Unlink size={20} />}
                         </button>
                     </div>
                 )}
@@ -673,7 +755,7 @@ function App() {
                     className={`flex flex-col h-full overflow-y-auto transition-all duration-300 ${
                         viewMode === 'preview' ? 'w-full' : viewMode === 'split' ? 'w-1/2' : 'w-0 hidden'
                     } bg-white dark:bg-zinc-900`}
-                    onScroll={() => viewMode === 'split' && !isSyncActive && handleScroll('preview')}
+                    onScroll={() => handleScroll('preview')}
                 >
                     <div 
                         id="markdown-preview" 

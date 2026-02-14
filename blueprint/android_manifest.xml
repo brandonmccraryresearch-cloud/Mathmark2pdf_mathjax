@@ -6,9 +6,13 @@
     <!-- Required for Gemini API -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Required for Saving/Reading Files -->
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <!-- Fix #10: Use scoped storage permissions for modern Android (API 29+) -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <!-- For Android 13+ (API 33) media access -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
 
     <application
         android:allowBackup="true"
@@ -16,6 +20,7 @@
         android:label="MathMark2PDF"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
+        android:requestLegacyExternalStorage="true"
         android:theme="@style/AppTheme">
         
         <!-- ... Activity Definitions ... -->
